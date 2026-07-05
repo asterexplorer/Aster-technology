@@ -1,0 +1,11 @@
+# Dependencies
+node_modules/
+
+# Environment secrets — NEVER commit this
+.env
+
+# Data store (optional — remove if you want to track data in git)
+data/inquiries.json
+
+# Logs
+*.log
