@@ -6,6 +6,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import morgan from 'morgan';
 import rateLimit from 'express-rate-limit';
+import { query, testConnection } from './db.js';
+import { authMiddleware, signToken } from './auth.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -62,14 +64,58 @@ const ensureDataStore = async () => {
   }
 };
 
+const ensureInquiriesTable = async () => {
+  await query(`
+    CREATE TABLE IF NOT EXISTS inquiries (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      company TEXT,
+      service TEXT,
+      message TEXT,
+      project_type TEXT,
+      features JSONB DEFAULT '[]'::jsonb,
+      timeline TEXT,
+      price_range TEXT,
+      status TEXT NOT NULL DEFAULT 'New',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ
+    )
+  `);
+};
+
+const mapDbRowToInquiry = (row) => ({
+  id: row.id,
+  type: row.type,
+  name: row.name,
+  email: row.email,
+  company: row.company,
+  service: row.service,
+  message: row.message,
+  projectType: row.project_type,
+  features: Array.isArray(row.features) ? row.features : [],
+  timeline: row.timeline,
+  priceRange: row.price_range,
+  status: row.status,
+  createdAt: row.created_at,
+});
+
 const readInquiries = async () => {
   try {
-    await ensureDataStore();
-    const data = await fs.promises.readFile(DATA_FILE, 'utf-8');
-    return JSON.parse(data);
+    await ensureInquiriesTable();
+    const result = await query('SELECT * FROM inquiries ORDER BY created_at DESC, id DESC');
+    return result.rows.map(mapDbRowToInquiry);
   } catch (error) {
-    console.error('Error reading data file, resetting to empty array:', error);
-    return [];
+    console.error('Database read failed, falling back to JSON file:', error);
+    try {
+      await ensureDataStore();
+      const data = await fs.promises.readFile(DATA_FILE, 'utf-8');
+      return JSON.parse(data);
+    } catch (fileError) {
+      console.error('Error reading data file, resetting to empty array:', fileError);
+      return [];
+    }
   }
 };
 
@@ -80,6 +126,60 @@ const writeInquiries = async (data) => {
     return true;
   } catch (error) {
     console.error('Error writing data file:', error);
+    return false;
+  }
+};
+
+const saveInquiryToDatabase = async (inquiry) => {
+  try {
+    await ensureInquiriesTable();
+    await query(
+      `INSERT INTO inquiries (
+        id, type, name, email, company, service, message, project_type, features, timeline, price_range, status, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+      [
+        inquiry.id,
+        inquiry.type,
+        inquiry.name,
+        inquiry.email,
+        inquiry.company || null,
+        inquiry.service || null,
+        inquiry.message || null,
+        inquiry.projectType || null,
+        JSON.stringify(inquiry.features || []),
+        inquiry.timeline || null,
+        inquiry.priceRange || null,
+        inquiry.status || 'New',
+        inquiry.createdAt || new Date().toISOString(),
+      ],
+    );
+    return true;
+  } catch (error) {
+    console.error('Database save failed, falling back to JSON file:', error);
+    const inquiries = await readInquiries();
+    inquiries.unshift(inquiry);
+    return await writeInquiries(inquiries);
+  }
+};
+
+const updateInquiryStatusInDatabase = async (id, status) => {
+  try {
+    await ensureInquiriesTable();
+    await query('UPDATE inquiries SET status = $1, updated_at = NOW() WHERE id = $2', [status, id]);
+    return true;
+  } catch (error) {
+    console.error('Database update failed:', error);
+    return false;
+  }
+};
+
+const deleteInquiryFromDatabase = async (id) => {
+  try {
+    await ensureInquiriesTable();
+    await query('DELETE FROM inquiries WHERE id = $1', [id]);
+    return true;
+  } catch (error) {
+    console.error('Database delete failed:', error);
     return false;
   }
 };
@@ -154,8 +254,7 @@ app.post('/api/contact', publicFormLimiter, async (req, res, next) => {
       createdAt: new Date().toISOString(),
     };
 
-    inquiries.unshift(newInquiry);
-    if (await writeInquiries(inquiries)) {
+    if (await saveInquiryToDatabase(newInquiry)) {
       res.status(201).json({ success: true, message: 'Inquiry submitted successfully!', data: newInquiry });
     } else {
       res.status(500).json({ error: 'Failed to save inquiry.' });
@@ -206,8 +305,7 @@ app.post('/api/estimate', publicFormLimiter, async (req, res, next) => {
       createdAt: new Date().toISOString(),
     };
 
-    inquiries.unshift(newEstimate);
-    if (await writeInquiries(inquiries)) {
+    if (await saveInquiryToDatabase(newEstimate)) {
       res.status(201).json({ success: true, message: 'Project estimate inquiry submitted!', data: newEstimate });
     } else {
       res.status(500).json({ error: 'Failed to save project estimate.' });
@@ -215,6 +313,21 @@ app.post('/api/estimate', publicFormLimiter, async (req, res, next) => {
   } catch (err) {
     next(err);
   }
+});
+
+app.post('/api/login', (req, res) => {
+  const { username, password } = req.body;
+
+  if (username === 'admin' && password === 'admin123') {
+    const token = signToken({ sub: 'admin', role: 'admin' });
+    return res.json({ token });
+  }
+
+  return res.status(401).json({ error: 'Invalid credentials' });
+});
+
+app.get('/api/profile', authMiddleware, (req, res) => {
+  res.json({ user: req.user });
 });
 
 /** Get all inquiries (Admin) — with optional pagination */
@@ -267,11 +380,10 @@ app.patch('/api/inquiries/:id', requireAdmin, async (req, res, next) => {
       return res.status(404).json({ error: 'Inquiry not found.' });
     }
 
-    inquiries[index].status = sanitize(status);
-    inquiries[index].updatedAt = new Date().toISOString();
+    const updatedInquiry = { ...inquiries[index], status: sanitize(status), updatedAt: new Date().toISOString() };
 
-    if (await writeInquiries(inquiries)) {
-      res.json({ success: true, message: 'Status updated successfully.', data: inquiries[index] });
+    if (await updateInquiryStatusInDatabase(id, updatedInquiry.status)) {
+      res.json({ success: true, message: 'Status updated successfully.', data: updatedInquiry });
     } else {
       res.status(500).json({ error: 'Failed to update status.' });
     }
@@ -293,7 +405,7 @@ app.delete('/api/inquiries/:id', requireAdmin, async (req, res, next) => {
 
     const [deleted] = inquiries.splice(index, 1);
 
-    if (await writeInquiries(inquiries)) {
+    if (await deleteInquiryFromDatabase(id)) {
       res.json({ success: true, message: 'Inquiry deleted successfully.', data: deleted });
     } else {
       res.status(500).json({ error: 'Failed to delete inquiry.' });
@@ -320,6 +432,14 @@ app.use((err, req, res, next) => {
 // ─── Start Server ─────────────────────────────────────────────────────────────
 
 await ensureDataStore();
+
+try {
+  const dbTime = await testConnection();
+  console.log('✅ PostgreSQL connected:', dbTime.now);
+} catch (error) {
+  console.error('⚠️ PostgreSQL connection failed:', error.message);
+}
+
 app.listen(PORT, () => {
   console.log(`✅ Server is running on http://localhost:${PORT}`);
   console.log(`🔐 Admin key loaded: ${ADMIN_SECRET ? 'YES' : 'NO — set ADMIN_SECRET in .env!'}`);
